@@ -54,6 +54,25 @@ typedef struct {
     double max_oklab_de;
 } kmc_metrics;
 
+typedef enum {
+    KMC_STAGE_SEED = 0,
+    KMC_STAGE_LLOYD = 1
+} kmc_trace_stage;
+
+typedef struct {
+    kmc_trace_stage stage;
+    int step;
+    int k;
+    const kmc_oklab *centroids;
+    const kmc_oklab *samples;
+    /* Sample-to-centroid index during KMC_STAGE_LLOYD; NULL during KMC_STAGE_SEED. */
+    const int *assignments;
+    size_t sample_count;
+    float max_shift;
+} kmc_trace_event;
+
+typedef void (*kmc_trace_cb)(const kmc_trace_event *ev, void *user);
+
 /* Color space conversions between 8-bit sRGB and perceptual Oklab. */
 kmc_oklab kmc_rgb_to_oklab(uint8_t r, uint8_t g, uint8_t b);
 kmc_rgba kmc_oklab_to_rgb(kmc_oklab c);
@@ -73,6 +92,16 @@ kmc_status kmc_fit(const uint8_t *pixels,
                    int channels,
                    const kmc_options *opts,
                    kmc_palette *out_palette);
+
+/* Same as kmc_fit, invoking cb (if non-NULL) after each K-Means++ seed and Lloyd step. */
+kmc_status kmc_fit_trace(const uint8_t *pixels,
+                         size_t width,
+                         size_t height,
+                         int channels,
+                         const kmc_options *opts,
+                         kmc_palette *out_palette,
+                         kmc_trace_cb cb,
+                         void *user);
 
 /*
  * Map every pixel to its nearest palette index (0..palette->count-1).

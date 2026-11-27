@@ -188,7 +188,9 @@ static int kmeans_pp_init(const kmc_oklab *samples,
                           int target_k,
                           uint64_t *rng,
                           kmc_oklab *centroids,
-                          float *min_dist2) {
+                          float *min_dist2,
+                          kmc_trace_cb cb,
+                          void *user) {
     size_t first = (size_t)(kmc_rng_next(rng) % (uint64_t)n);
     centroids[0] = samples[first];
 
@@ -200,6 +202,11 @@ static int kmeans_pp_init(const kmc_oklab *samples,
     }
 
     int count = 1;
+    if (cb) {
+        kmc_trace_event ev = { KMC_STAGE_SEED, count, count, centroids, samples, NULL, n, 0.0f };
+        cb(&ev, user);
+    }
+
     for (int c = 1; c < target_k; c++) {
         if (total_dist2 <= 1e-12) {
             break;
@@ -233,6 +240,10 @@ static int kmeans_pp_init(const kmc_oklab *samples,
             total_dist2 += (double)min_dist2[i];
         }
         count++;
+        if (cb) {
+            kmc_trace_event ev = { KMC_STAGE_SEED, count, count, centroids, samples, NULL, n, 0.0f };
+            cb(&ev, user);
+        }
     }
 
     return count;
@@ -248,7 +259,9 @@ static kmc_status kmeans_lloyd(const kmc_oklab *samples,
                                kmc_oklab *centroids,
                                int k,
                                int max_iters,
-                               uint64_t *rng) {
+                               uint64_t *rng,
+                               kmc_trace_cb cb,
+                               void *user) {
     int *assign = (int *)malloc(n * sizeof(*assign));
     if (!assign) {
         return KMC_ERR_ALLOC;
@@ -325,6 +338,13 @@ static kmc_status kmeans_lloyd(const kmc_oklab *samples,
             }
         }
 
+        if (cb) {
+            kmc_trace_event ev = {
+                KMC_STAGE_LLOYD, iter + 1, k, centroids, samples, assign, n, sqrtf(max_shift2)
+            };
+            cb(&ev, user);
+        }
+
         /* Stop once assignments settle or every centroid moves < 0.001 in Oklab. */
         if (!changed || max_shift2 < 1e-6f) {
             break;
@@ -389,12 +409,14 @@ static void finalize_palette(const kmc_oklab *centroids,
     out_palette->has_transparency = has_transparency;
 }
 
-kmc_status kmc_fit(const uint8_t *pixels,
-                   size_t width,
-                   size_t height,
-                   int channels,
-                   const kmc_options *opts,
-                   kmc_palette *out_palette) {
+kmc_status kmc_fit_trace(const uint8_t *pixels,
+                         size_t width,
+                         size_t height,
+                         int channels,
+                         const kmc_options *opts,
+                         kmc_palette *out_palette,
+                         kmc_trace_cb cb,
+                         void *user) {
     if (!pixels || !opts || !out_palette) {
         return KMC_ERR_INVALID_ARG;
     }
@@ -453,10 +475,10 @@ kmc_status kmc_fit(const uint8_t *pixels,
     }
 
     kmc_oklab centroids[KMC_MAX_COLORS];
-    int k = kmeans_pp_init(samples, sample_count, target_k, &rng, centroids, min_dist2);
+    int k = kmeans_pp_init(samples, sample_count, target_k, &rng, centroids, min_dist2, cb, user);
     free(min_dist2);
 
-    st = kmeans_lloyd(samples, sample_count, centroids, k, max_iters, &rng);
+    st = kmeans_lloyd(samples, sample_count, centroids, k, max_iters, &rng, cb, user);
     free(samples);
     if (st != KMC_OK) {
         return st;
@@ -465,6 +487,15 @@ kmc_status kmc_fit(const uint8_t *pixels,
     sort_centroids(centroids, k);
     finalize_palette(centroids, k, has_transparency, out_palette);
     return KMC_OK;
+}
+
+kmc_status kmc_fit(const uint8_t *pixels,
+                   size_t width,
+                   size_t height,
+                   int channels,
+                   const kmc_options *opts,
+                   kmc_palette *out_palette) {
+    return kmc_fit_trace(pixels, width, height, channels, opts, out_palette, NULL, NULL);
 }
 
 /*
