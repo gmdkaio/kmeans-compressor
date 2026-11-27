@@ -1,4 +1,6 @@
 #include "kmeans.h"
+#include "png_io.h"
+#include "lodepng.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -256,6 +258,244 @@ static void test_fit_determinism(void) {
     free(img);
 }
 
+static void test_remap_exact_vs_bruteforce(void) {
+    const size_t w = 64, h = 64;
+    uint8_t *img = (uint8_t *)malloc(w * h * 3);
+    uint8_t *indices = (uint8_t *)malloc(w * h);
+    CHECK(img != NULL && indices != NULL, "alloc remap exactness buffers");
+
+    for (size_t y = 0; y < h; y++) {
+        for (size_t x = 0; x < w; x++) {
+            size_t i = (y * w + x) * 3;
+            img[i + 0] = (uint8_t)(x * 4);
+            img[i + 1] = (uint8_t)(y * 4);
+            img[i + 2] = (uint8_t)(((x * 3 + y * 5) ^ (x << 1)) & 255);
+        }
+    }
+
+    kmc_options opts = kmc_default_options(64);
+    kmc_palette pal;
+    CHECK(kmc_fit(img, w, h, 3, &opts, &pal) == KMC_OK, "fit k=64 succeeds");
+    CHECK(kmc_remap(img, w, h, 3, &pal, 128, 0, indices) == KMC_OK, "remap nearest succeeds");
+
+    kmc_oklab pal_lab[KMC_MAX_COLORS];
+    for (int c = 0; c < pal.count; c++) {
+        pal_lab[c] = kmc_rgb_to_oklab(pal.colors[c].r, pal.colors[c].g, pal.colors[c].b);
+    }
+
+    int mismatches = 0;
+    for (size_t i = 0; i < w * h; i++) {
+        kmc_oklab px = kmc_rgb_to_oklab(img[i * 3 + 0], img[i * 3 + 1], img[i * 3 + 2]);
+        float chosen_d = kmc_oklab_dist2(px, pal_lab[indices[i]]);
+        float min_d = chosen_d;
+        for (int c = 0; c < pal.count; c++) {
+            float d = kmc_oklab_dist2(px, pal_lab[c]);
+            if (d < min_d) {
+                min_d = d;
+            }
+        }
+        if (chosen_d > min_d + 1e-6f) {
+            mismatches++;
+        }
+    }
+    CHECK(mismatches == 0, "sorted-L pruning + cache matches exact brute-force nearest neighbor");
+
+    free(img);
+    free(indices);
+}
+
+static void test_remap_transparency_and_lossless(void) {
+    const size_t w = 32, h = 32;
+    uint8_t *img = (uint8_t *)malloc(w * h * 4);
+    uint8_t *idx0 = (uint8_t *)malloc(w * h);
+    uint8_t *idx1 = (uint8_t *)malloc(w * h);
+    CHECK(img != NULL && idx0 != NULL && idx1 != NULL, "alloc alpha remap buffers");
+
+    const uint8_t src[3][3] = {
+        { 240,  40,  40 },
+        {  40, 220,  60 },
+        {  40,  80, 240 }
+    };
+    for (size_t i = 0; i < w * h; i++) {
+        if (i % 3 == 0) {
+            img[i * 4 + 0] = 123;
+            img[i * 4 + 1] = 45;
+            img[i * 4 + 2] = 67;
+            img[i * 4 + 3] = 0;
+        } else {
+            const uint8_t *c = src[i % 3];
+            img[i * 4 + 0] = c[0];
+            img[i * 4 + 1] = c[1];
+            img[i * 4 + 2] = c[2];
+            img[i * 4 + 3] = 255;
+        }
+    }
+
+    kmc_options opts = kmc_default_options(4);
+    kmc_palette pal;
+    CHECK(kmc_fit(img, w, h, 4, &opts, &pal) == KMC_OK, "fit alpha 4-color succeeds");
+    CHECK(kmc_remap(img, w, h, 4, &pal, 128, 0, idx0) == KMC_OK, "remap alpha nearest succeeds");
+    CHECK(kmc_remap(img, w, h, 4, &pal, 128, 1, idx1) == KMC_OK, "remap alpha dither succeeds");
+
+    int alpha_errors = 0;
+    for (size_t i = 0; i < w * h; i++) {
+        int is_trans = (i % 3 == 0);
+        if (is_trans && (idx0[i] != 0 || idx1[i] != 0)) {
+            alpha_errors++;
+        }
+        if (!is_trans && (idx0[i] == 0 || idx1[i] == 0)) {
+            alpha_errors++;
+        }
+    }
+    CHECK(alpha_errors == 0, "transparent and opaque pixels stay strictly separated");
+
+    kmc_metrics m;
+    CHECK(kmc_evaluate(img, w, h, 4, &pal, 128, idx0, &m) == KMC_OK, "evaluate exact alpha image succeeds");
+    CHECK(m.mean_oklab_de == 0.0 && m.max_oklab_de == 0.0 && isinf(m.psnr_db),
+          "exact palette match yields 0 Oklab error and infinite PSNR");
+
+    free(img);
+    free(idx0);
+    free(idx1);
+}
+
+static void test_dither_preserves_midtone_lightness(void) {
+    /* Quantizing flat mid-gray (128,128,128) to a 2-color [black, white] palette:
+     * nearest snaps every pixel to one extreme, while dithering averages back to mid-gray. */
+    const size_t w = 64, h = 64;
+    uint8_t *img = (uint8_t *)malloc(w * h * 3);
+    uint8_t *idx_nodither = (uint8_t *)malloc(w * h);
+    uint8_t *idx_dither = (uint8_t *)malloc(w * h);
+    CHECK(img != NULL && idx_nodither != NULL && idx_dither != NULL, "alloc dither test buffers");
+
+    memset(img, 128, w * h * 3);
+
+    kmc_palette bw;
+    memset(&bw, 0, sizeof(bw));
+    bw.count = 2;
+    bw.colors[0] = (kmc_rgba){ 0, 0, 0, 255 };
+    bw.colors[1] = (kmc_rgba){ 255, 255, 255, 255 };
+
+    CHECK(kmc_remap(img, w, h, 3, &bw, 128, 0, idx_nodither) == KMC_OK, "remap bw nearest");
+    CHECK(kmc_remap(img, w, h, 3, &bw, 128, 1, idx_dither) == KMC_OK, "remap bw dither");
+
+    kmc_oklab target = kmc_rgb_to_oklab(128, 128, 128);
+    double sum_nodither = 0.0;
+    double sum_dither = 0.0;
+    for (size_t i = 0; i < w * h; i++) {
+        sum_nodither += (idx_nodither[i] == 1) ? 1.0 : 0.0;
+        sum_dither += (idx_dither[i] == 1) ? 1.0 : 0.0;
+    }
+    double avg_nodither = sum_nodither / (double)(w * h);
+    double avg_dither = sum_dither / (double)(w * h);
+
+    CHECK(fabs(avg_nodither - (double)target.L) > 0.30, "nearest snaps flat gray to extreme");
+    CHECK(fabs(avg_dither - (double)target.L) < 0.02, "Floyd-Steinberg dithering preserves average Oklab lightness");
+
+    free(img);
+    free(idx_nodither);
+    free(idx_dither);
+}
+
+static void test_quality_improves_with_k(void) {
+    const size_t w = 128, h = 128;
+    uint8_t *img = (uint8_t *)malloc(w * h * 3);
+    uint8_t *idx = (uint8_t *)malloc(w * h);
+    CHECK(img != NULL && idx != NULL, "alloc quality scaling buffers");
+
+    for (size_t y = 0; y < h; y++) {
+        for (size_t x = 0; x < w; x++) {
+            size_t i = (y * w + x) * 3;
+            img[i + 0] = (uint8_t)(x * 2);
+            img[i + 1] = (uint8_t)(y * 2);
+            img[i + 2] = (uint8_t)((x + y) & 255);
+        }
+    }
+
+    int ks[3] = { 16, 64, 256 };
+    kmc_metrics m[3];
+    for (int t = 0; t < 3; t++) {
+        kmc_options opts = kmc_default_options(ks[t]);
+        kmc_palette pal;
+        CHECK(kmc_fit(img, w, h, 3, &opts, &pal) == KMC_OK, "fit quality gradient");
+        CHECK(kmc_remap(img, w, h, 3, &pal, 128, 0, idx) == KMC_OK, "remap quality gradient");
+        CHECK(kmc_evaluate(img, w, h, 3, &pal, 128, idx, &m[t]) == KMC_OK, "evaluate quality gradient");
+    }
+
+    CHECK(m[1].mean_oklab_de < m[0].mean_oklab_de && m[2].mean_oklab_de < m[1].mean_oklab_de,
+          "mean Oklab dE decreases as K increases (16 -> 64 -> 256)");
+    CHECK(m[1].psnr_db > m[0].psnr_db && m[2].psnr_db > m[1].psnr_db,
+          "PSNR increases as K increases (16 -> 64 -> 256)");
+
+    free(img);
+    free(idx);
+}
+
+static void test_png8_roundtrip_bitdepths_and_trns(void) {
+    const size_t w = 32, h = 24;
+    uint8_t *rgba = (uint8_t *)malloc(w * h * 4);
+    uint8_t *indices = (uint8_t *)malloc(w * h);
+    CHECK(rgba != NULL && indices != NULL, "alloc png roundtrip buffers");
+
+    const int test_ks[4] = { 2, 4, 16, 64 };
+    const unsigned expected_bd[4] = { 1, 2, 4, 8 };
+
+    for (int t = 0; t < 4; t++) {
+        for (size_t y = 0; y < h; y++) {
+            for (size_t x = 0; x < w; x++) {
+                size_t i = y * w + x;
+                int transparent = (t == 1 && (x + y) % 5 == 0);
+                rgba[i * 4 + 0] = (uint8_t)((x * 8) & 255);
+                rgba[i * 4 + 1] = (uint8_t)((y * 10) & 255);
+                rgba[i * 4 + 2] = (uint8_t)(((x * 7 + y * 13)) & 255);
+                rgba[i * 4 + 3] = transparent ? 0 : 255;
+            }
+        }
+
+        kmc_options opts = kmc_default_options(test_ks[t]);
+        kmc_palette pal;
+        CHECK(kmc_fit(rgba, w, h, 4, &opts, &pal) == KMC_OK, "fit for png8 roundtrip");
+        CHECK(kmc_remap(rgba, w, h, 4, &pal, 128, 0, indices) == KMC_OK, "remap for png8 roundtrip");
+
+        unsigned char *png = NULL;
+        size_t png_size = 0;
+        CHECK(kmc_encode_png8(indices, w, h, &pal, &png, &png_size) == 0, "encode png8 succeeds");
+        CHECK(png != NULL && png_size > 0, "encoded png8 non-empty");
+
+        /* Inspect encoded PNG metadata. */
+        LodePNGState inspect_state;
+        lodepng_state_init(&inspect_state);
+        unsigned iw = 0, ih = 0;
+        CHECK(lodepng_inspect(&iw, &ih, &inspect_state, png, png_size) == 0, "lodepng_inspect succeeds");
+        CHECK(iw == (unsigned)w && ih == (unsigned)h, "png dimensions match");
+        CHECK(inspect_state.info_png.color.colortype == LCT_PALETTE, "png color type is indexed PLTE");
+        CHECK(inspect_state.info_png.color.bitdepth == expected_bd[t], "png uses smallest legal bitdepth");
+        lodepng_state_cleanup(&inspect_state);
+
+        /* Decode back to RGBA and verify exact pixel-for-pixel match with palette[indices[i]]. */
+        unsigned char *decoded = NULL;
+        unsigned dw = 0, dh = 0;
+        CHECK(lodepng_decode32(&decoded, &dw, &dh, png, png_size) == 0, "lodepng_decode32 succeeds");
+        int px_mismatches = 0;
+        for (size_t i = 0; i < w * h; i++) {
+            kmc_rgba expected = pal.colors[indices[i]];
+            if (decoded[i * 4 + 0] != expected.r ||
+                decoded[i * 4 + 1] != expected.g ||
+                decoded[i * 4 + 2] != expected.b ||
+                decoded[i * 4 + 3] != expected.a) {
+                px_mismatches++;
+            }
+        }
+        CHECK(px_mismatches == 0, "decoded PNG-8 RGBA pixels match quantized palette exactly");
+
+        free(decoded);
+        free(png);
+    }
+
+    free(rgba);
+    free(indices);
+}
+
 int main(void) {
     test_oklab_anchors();
     test_oklab_roundtrip();
@@ -265,11 +505,16 @@ int main(void) {
     test_fit_exact_four_colors();
     test_fit_transparency();
     test_fit_determinism();
+    test_remap_exact_vs_bruteforce();
+    test_remap_transparency_and_lossless();
+    test_dither_preserves_midtone_lightness();
+    test_quality_improves_with_k();
+    test_png8_roundtrip_bitdepths_and_trns();
 
     if (failures > 0) {
         fprintf(stderr, "%d test(s) failed\n", failures);
         return 1;
     }
-    printf("all batch 2 + 3 tests passed\n");
+    printf("all batch 2 + 3 + 4 + 5 tests passed\n");
     return 0;
 }
