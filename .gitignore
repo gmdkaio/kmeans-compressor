@@ -4,6 +4,7 @@ kmc
 test_runner
 *.o
 
-# Local docs and markdown notes
+# Local docs and markdown notes (keep public README tracked)
 docs/
 *.md
+!README.md
