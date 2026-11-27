@@ -3,6 +3,7 @@
 #include "kmeans.h"
 #include "png_io.h"
 #include "tui.h"
+#include "viz.h"
 #include "lodepng.h"
 #include "stb_image.h"
 
@@ -18,16 +19,17 @@ static void print_usage(FILE *out, const char *prog) {
     fprintf(out,
             "usage: %s <input> [-o <output.png>] [options]\n"
             "\n"
-            "  omit -o to open the interactive 24-bit ANSI terminal preview (TUI)\n"
+            "  omit -o and --trace-dir to open the interactive 24-bit ANSI TUI\n"
             "\n"
             "options:\n"
-            "  -k <2..256>     target palette colors (default: 64)\n"
-            "  -o <path>       CLI mode: write indexed PNG-8 file (never overwrites input)\n"
-            "  -d, --dither    enable serpentine Floyd-Steinberg dithering in Oklab\n"
-            "  --seed <n>      deterministic PRNG seed (uint64)\n"
-            "  --samples <n>   max subsample pixels for K-Means++ (default: 8192)\n"
-            "  --iters <n>     max Lloyd iterations (default: 20)\n"
-            "  -h, --help      show this help\n",
+            "  -k <2..256>        target palette colors (default: 64)\n"
+            "  -o <path>          CLI mode: write indexed PNG-8 file (never overwrites input)\n"
+            "  --trace-dir <dir>  export 1280x720 PNG frames of K-Means++ seeding & Lloyd steps\n"
+            "  -d, --dither       enable serpentine Floyd-Steinberg dithering in Oklab\n"
+            "  --seed <n>         deterministic PRNG seed (uint64)\n"
+            "  --samples <n>      max subsample pixels for K-Means++ (default: 8192)\n"
+            "  --iters <n>        max Lloyd iterations (default: 20)\n"
+            "  -h, --help         show this help\n",
             prog);
 }
 
@@ -85,6 +87,7 @@ static double ms_between(clock_t t0, clock_t t1) {
 int main(int argc, char **argv) {
     const char *in_path = NULL;
     const char *out_path = NULL;
+    const char *trace_dir = NULL;
     kmc_options opts = kmc_default_options(64);
 
     for (int i = 1; i < argc; i++) {
@@ -105,6 +108,12 @@ int main(int argc, char **argv) {
                 return 1;
             }
             out_path = argv[++i];
+        } else if (strcmp(arg, "--trace-dir") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "error: --trace-dir expects a directory path\n");
+                return 1;
+            }
+            trace_dir = argv[++i];
         } else if (strcmp(arg, "-d") == 0 || strcmp(arg, "--dither") == 0) {
             opts.dither = 1;
         } else if (strcmp(arg, "--seed") == 0) {
@@ -156,25 +165,43 @@ int main(int argc, char **argv) {
     size_t width = (size_t)w;
     size_t height = (size_t)h;
 
-    if (!out_path) {
+    if (!out_path && !trace_dir) {
         int rc = kmc_tui_run(in_path, in_bytes, pixels, width, height, opts);
         stbi_image_free(pixels);
         return rc;
     }
-    uint8_t *indices = (uint8_t *)malloc(width * height);
-    if (!indices) {
-        fprintf(stderr, "error: out of memory allocating index buffer\n");
-        stbi_image_free(pixels);
-        return 1;
-    }
 
     kmc_palette pal;
     clock_t t0 = clock();
-    kmc_status st = kmc_fit(pixels, width, height, 4, &opts, &pal);
+    kmc_status st;
+    if (trace_dir) {
+        int frames = 0;
+        st = kmc_viz_export_trace(pixels, width, height, 4, &opts, trace_dir, &pal, &frames);
+        if (st != KMC_OK) {
+            fprintf(stderr, "error: --trace-dir export failed (status %d)\n", (int)st);
+            stbi_image_free(pixels);
+            return 1;
+        }
+        printf("trace:   wrote %d frames (1280x720) to %s/frame_000.png\n", frames, trace_dir);
+        printf("video:   ffmpeg -y -framerate 6 -i %s/frame_%%03d.png -c:v libx264 -pix_fmt yuv420p trace.mp4\n",
+               trace_dir);
+        if (!out_path) {
+            stbi_image_free(pixels);
+            return 0;
+        }
+    } else {
+        st = kmc_fit(pixels, width, height, 4, &opts, &pal);
+        if (st != KMC_OK) {
+            fprintf(stderr, "error: kmc_fit failed (status %d)\n", (int)st);
+            stbi_image_free(pixels);
+            return 1;
+        }
+    }
     clock_t t1 = clock();
-    if (st != KMC_OK) {
-        fprintf(stderr, "error: kmc_fit failed (status %d)\n", (int)st);
-        free(indices);
+
+    uint8_t *indices = (uint8_t *)malloc(width * height);
+    if (!indices) {
+        fprintf(stderr, "error: out of memory allocating index buffer\n");
         stbi_image_free(pixels);
         return 1;
     }

@@ -6,6 +6,18 @@ Zero external frameworks: only POSIX `<termios.h>` / `<poll.h>`, standard C99 (`
 
 ![kmc interactive 24-bit ANSI TUI preview on kodim23](assets/tui_demo.png)
 
+## How K-Means++ converges (live algorithm trace)
+
+`kmc --trace-dir <dir>` exports `1280x720` PNG frames directly in pure C99 showing **Stage 1 (K-Means++ seeding)** and **Stage 2 (Lloyd refinement)**: quantized image, Oklab $\Delta E$ error heatmap, mean error curve, 2D Oklab `(a, b)` color cloud with centroid motion trails, and sorted palette bar.
+
+**Autumn Mountain Lake (`K=16`, warm gold vs cobalt blue chroma spread):**
+
+![K-Means++ trace on Autumn Mountain Lake](assets/trace_lake.gif)
+
+**Moraine Lake (`K=16`, pine green, turquoise water, and snow peaks):**
+
+![K-Means++ trace on Moraine Lake](assets/trace_moraine.gif)
+
 ## Benchmarks (Kodak Lossless True Color Suite)
 
 Measured on the public-domain [Kodak Lossless True Color Image Suite](https://r0k.us/graphics/kodak/) (`768x512`, 24-bit lossless PNG, compiled with `-O3`):
@@ -51,12 +63,14 @@ make debug    # sanitized binary -> ./build/debug/kmc
 ```sh
 ./kmc input.png -k 256 -o output.png
 ./kmc input.png -k 64 --dither --seed 42 -o output.png
+./kmc input.png -k 16 --trace-dir frames/
 ```
 
 Options:
 
 - `-k <2..256>`: target palette size (default `64`)
 - `-o <path>`: output indexed PNG-8 path (refuses to overwrite input, including symlinks and relative aliases)
+- `--trace-dir <dir>`: export `1280x720` PNG frames of every K-Means++ seeding and Lloyd iteration step
 - `-d`, `--dither`: enable serpentine Floyd-Steinberg error diffusion in Oklab
 - `--seed <uint64>`: deterministic SplitMix64 seed
 - `--samples <n>`: max opaque subsample pixels for K-Means++ (default `8192`)
@@ -64,7 +78,7 @@ Options:
 
 ### Interactive TUI mode
 
-Omit `-o` to launch the live 24-bit ANSI half-block (`▀`) preview:
+Omit `-o` and `--trace-dir` to launch the live 24-bit ANSI half-block (`▀`) preview:
 
 ```sh
 ./kmc assets/kodim23_orig.png
@@ -76,6 +90,7 @@ Omit `-o` to launch the live 24-bit ANSI half-block (`▀`) preview:
 | `[` / `]` or `-` / `+` | Adjust `K` by `-1` / `+1` |
 | `d` | Toggle serpentine Floyd-Steinberg dithering |
 | `o` | Flip between original and quantized preview |
+| `m` | Toggle live Oklab $\Delta E$ perceptual error heatmap |
 | `e` | Encode full-res PNG-8 in memory and show exact file size, PSNR, and Oklab dE |
 | `s` | Save non-destructively to `<stem>_k<K>[_dither].png` (steps to `_1.png` on collision) |
 | `q` / `Esc` / `Ctrl-C` | Restore terminal cleanly and quit |
