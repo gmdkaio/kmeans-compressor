@@ -1,0 +1,5 @@
+# Exclude vendored third-party libraries from GitHub language stats and diffs
+include/** linguist-vendored
+
+# Ensure C99 headers are classified as C rather than C++
+src/*.h linguist-language=C
