@@ -26,17 +26,17 @@ Measured on the public-domain [Kodak Lossless True Color Image Suite](https://r0
 
 ### Visual comparison
 
-`kodim23` **(Macaws):** `544.5 KB` **PNG-24 -&gt;** `160.0 KB` **PNG-8 (-70.6%) /** `208.3 KB` **dithered (-61.8%)**
+**`kodim23` (Macaws): `544.5 KB` PNG-24 -> `160.0 KB` PNG-8 (-70.6%) / `208.3 KB` dithered (-61.8%)**
 
 | Original PNG-24 (`544.5 KB`) | `kmc -k 256` (`160.0 KB`, `-70.6%`) | `kmc -k 256 -d` (`208.3 KB`, `-61.8%`) |
 | --- | --- | --- |
-|  |  |  |
+| ![kodim23 original](assets/kodim23_orig.png) | ![kodim23 k256](assets/kodim23_k256.png) | ![kodim23 k256 dithered](assets/kodim23_k256_dither.png) |
 
-`kodim03` **(Hats):** `491.1 KB` **PNG-24 -&gt;** `161.8 KB` **PNG-8 (-67.0%,** `37.36 dB`**, mean Oklab dE** `0.0066`**)**
+**`kodim03` (Hats): `491.1 KB` PNG-24 -> `161.8 KB` PNG-8 (-67.0%, `37.36 dB`, mean Oklab dE `0.0066`)**
 
 | Original PNG-24 (`491.1 KB`) | `kmc -k 256` (`161.8 KB`, `-67.0%`) |
 | --- | --- |
-|  |  |
+| ![kodim03 original](assets/kodim03_orig.png) | ![kodim03 k256](assets/kodim03_k256.png) |
 
 ## Build and usage
 
