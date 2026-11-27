@@ -33,6 +33,12 @@ typedef struct {
     int has_transparency;
 } kmc_palette;
 
+/*
+ * Quantizer configuration. Initialize with kmc_default_options(k).
+ * max_iters == 0 or max_samples == 0 uses built-in defaults; negative values fail.
+ * alpha_threshold == 0 treats all pixels as opaque (disables tRNS transparency).
+ * seed is passed directly to SplitMix64 (including 0).
+ */
 typedef struct {
     int k;
     int max_iters;

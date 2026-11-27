@@ -25,11 +25,8 @@ static void build_srgb_lut(float lut[256]) {
     }
 }
 
-static kmc_oklab rgb_to_oklab_lut(uint8_t r8, uint8_t g8, uint8_t b8, const float lut[256]) {
-    float r = lut[r8];
-    float g = lut[g8];
-    float b = lut[b8];
-
+/* Björn Ottosson's Oklab transform (linear sRGB -> LMS -> cube root -> Lab). */
+static kmc_oklab linear_rgb_to_oklab(float r, float g, float b) {
     float l = 0.4122214708f * r + 0.5363325363f * g + 0.0514459929f * b;
     float m = 0.2119034982f * r + 0.6806995451f * g + 0.1073969566f * b;
     float s = 0.0883024619f * r + 0.2817188376f * g + 0.6299787005f * b;
@@ -43,6 +40,10 @@ static kmc_oklab rgb_to_oklab_lut(uint8_t r8, uint8_t g8, uint8_t b8, const floa
     out.a = 1.9779984951f * l_ - 2.4285922050f * m_ + 0.4505937099f * s_;
     out.b = 0.0259040371f * l_ + 0.7827717662f * m_ - 0.8086757660f * s_;
     return out;
+}
+
+static kmc_oklab rgb_to_oklab_lut(uint8_t r8, uint8_t g8, uint8_t b8, const float lut[256]) {
+    return linear_rgb_to_oklab(lut[r8], lut[g8], lut[b8]);
 }
 
 static uint8_t linear_to_srgb(float x) {
@@ -55,35 +56,11 @@ static uint8_t linear_to_srgb(float x) {
     float s = (x <= 0.0031308f)
         ? (12.92f * x)
         : (1.055f * powf(x, 1.0f / 2.4f) - 0.055f);
-    int v = (int)(s * 255.0f + 0.5f);
-    if (v < 0) {
-        return 0;
-    }
-    if (v > 255) {
-        return 255;
-    }
-    return (uint8_t)v;
+    return (uint8_t)(s * 255.0f + 0.5f);
 }
 
-/* Björn Ottosson's Oklab transform (linear sRGB -> LMS -> cube root -> Lab). */
 kmc_oklab kmc_rgb_to_oklab(uint8_t r8, uint8_t g8, uint8_t b8) {
-    float r = srgb_to_linear(r8);
-    float g = srgb_to_linear(g8);
-    float b = srgb_to_linear(b8);
-
-    float l = 0.4122214708f * r + 0.5363325363f * g + 0.0514459929f * b;
-    float m = 0.2119034982f * r + 0.6806995451f * g + 0.1073969566f * b;
-    float s = 0.0883024619f * r + 0.2817188376f * g + 0.6299787005f * b;
-
-    float l_ = cbrtf(l);
-    float m_ = cbrtf(m);
-    float s_ = cbrtf(s);
-
-    kmc_oklab out;
-    out.L = 0.2104542553f * l_ + 0.7936177850f * m_ - 0.0040720468f * s_;
-    out.a = 1.9779984951f * l_ - 2.4285922050f * m_ + 0.4505937099f * s_;
-    out.b = 0.0259040371f * l_ + 0.7827717662f * m_ - 0.8086757660f * s_;
-    return out;
+    return linear_rgb_to_oklab(srgb_to_linear(r8), srgb_to_linear(g8), srgb_to_linear(b8));
 }
 
 kmc_rgba kmc_oklab_to_rgb(kmc_oklab c) {
@@ -421,13 +398,16 @@ kmc_status kmc_fit(const uint8_t *pixels,
     if (!pixels || !opts || !out_palette) {
         return KMC_ERR_INVALID_ARG;
     }
-    if (width == 0 || height == 0 || width > SIZE_MAX / height) {
-        return KMC_ERR_INVALID_ARG;
-    }
     if (channels != 3 && channels != 4) {
         return KMC_ERR_INVALID_ARG;
     }
+    if (width == 0 || height == 0 || width > SIZE_MAX / height / (size_t)channels) {
+        return KMC_ERR_INVALID_ARG;
+    }
     if (opts->k < KMC_MIN_COLORS || opts->k > KMC_MAX_COLORS) {
+        return KMC_ERR_INVALID_ARG;
+    }
+    if (opts->max_iters < 0 || opts->max_samples < 0) {
         return KMC_ERR_INVALID_ARG;
     }
 
@@ -435,8 +415,8 @@ kmc_status kmc_fit(const uint8_t *pixels,
 
     int max_iters = (opts->max_iters > 0) ? opts->max_iters : KMC_DEFAULT_MAX_ITERS;
     size_t max_samples = (opts->max_samples > 0) ? (size_t)opts->max_samples : KMC_DEFAULT_MAX_SAMPLES;
-    uint8_t alpha_threshold = (opts->alpha_threshold > 0) ? opts->alpha_threshold : KMC_DEFAULT_ALPHA_THRESHOLD;
-    uint64_t rng = (opts->seed != 0) ? opts->seed : KMC_DEFAULT_SEED;
+    uint8_t alpha_threshold = opts->alpha_threshold;
+    uint64_t rng = opts->seed;
 
     kmc_oklab *samples = NULL;
     size_t sample_count = 0;
@@ -462,9 +442,6 @@ kmc_status kmc_fit(const uint8_t *pixels,
     }
 
     int target_k = has_transparency ? (opts->k - 1) : opts->k;
-    if (target_k < 1) {
-        target_k = 1;
-    }
     if ((size_t)target_k > sample_count) {
         target_k = (int)sample_count;
     }
@@ -663,7 +640,6 @@ static kmc_status remap_dithered(const uint8_t *pixels,
 
     for (size_t y = 0; y < height; y++) {
         int reverse = (int)(y & 1);
-        int dir = reverse ? -1 : 1;
 
         for (size_t step = 0; step < width; step++) {
             size_t x = reverse ? (width - 1 - step) : step;
@@ -689,27 +665,29 @@ static kmc_status remap_dithered(const uint8_t *pixels,
             float ea = clampf(target.a - pal_lab[idx].a, -0.35f, 0.35f);
             float eb = clampf(target.b - pal_lab[idx].b, -0.35f, 0.35f);
 
-            int xn = (int)x + dir;
-            int xp = (int)x - dir;
+            int has_fwd = reverse ? (x > 0) : (x + 1 < width);
+            int has_bwd = reverse ? (x + 1 < width) : (x > 0);
+            size_t x_fwd = reverse ? (x - 1) : (x + 1);
+            size_t x_bwd = reverse ? (x + 1) : (x - 1);
 
-            if (xn >= 0 && (size_t)xn < width) {
-                curr_err[xn].L += eL * (7.0f / 16.0f);
-                curr_err[xn].a += ea * (7.0f / 16.0f);
-                curr_err[xn].b += eb * (7.0f / 16.0f);
+            if (has_fwd) {
+                curr_err[x_fwd].L += eL * (7.0f / 16.0f);
+                curr_err[x_fwd].a += ea * (7.0f / 16.0f);
+                curr_err[x_fwd].b += eb * (7.0f / 16.0f);
             }
             if (y + 1 < height) {
-                if (xp >= 0 && (size_t)xp < width) {
-                    next_err[xp].L += eL * (3.0f / 16.0f);
-                    next_err[xp].a += ea * (3.0f / 16.0f);
-                    next_err[xp].b += eb * (3.0f / 16.0f);
+                if (has_bwd) {
+                    next_err[x_bwd].L += eL * (3.0f / 16.0f);
+                    next_err[x_bwd].a += ea * (3.0f / 16.0f);
+                    next_err[x_bwd].b += eb * (3.0f / 16.0f);
                 }
                 next_err[x].L += eL * (5.0f / 16.0f);
                 next_err[x].a += ea * (5.0f / 16.0f);
                 next_err[x].b += eb * (5.0f / 16.0f);
-                if (xn >= 0 && (size_t)xn < width) {
-                    next_err[xn].L += eL * (1.0f / 16.0f);
-                    next_err[xn].a += ea * (1.0f / 16.0f);
-                    next_err[xn].b += eb * (1.0f / 16.0f);
+                if (has_fwd) {
+                    next_err[x_fwd].L += eL * (1.0f / 16.0f);
+                    next_err[x_fwd].a += ea * (1.0f / 16.0f);
+                    next_err[x_fwd].b += eb * (1.0f / 16.0f);
                 }
             }
         }
@@ -736,10 +714,10 @@ kmc_status kmc_remap(const uint8_t *pixels,
     if (!pixels || !palette || !out_indices) {
         return KMC_ERR_INVALID_ARG;
     }
-    if (width == 0 || height == 0 || width > SIZE_MAX / height) {
+    if (channels != 3 && channels != 4) {
         return KMC_ERR_INVALID_ARG;
     }
-    if (channels != 3 && channels != 4) {
+    if (width == 0 || height == 0 || width > SIZE_MAX / height / (size_t)channels) {
         return KMC_ERR_INVALID_ARG;
     }
     if (palette->count < 1 || palette->count > KMC_MAX_COLORS) {
@@ -747,8 +725,6 @@ kmc_status kmc_remap(const uint8_t *pixels,
     }
 
     size_t total_pixels = width * height;
-    uint8_t thresh = (alpha_threshold > 0) ? alpha_threshold : KMC_DEFAULT_ALPHA_THRESHOLD;
-
     float srgb_lut[256];
     build_srgb_lut(srgb_lut);
 
@@ -761,11 +737,11 @@ kmc_status kmc_remap(const uint8_t *pixels,
     }
 
     if (dither) {
-        return remap_dithered(pixels, width, height, channels, palette, thresh,
+        return remap_dithered(pixels, width, height, channels, palette, alpha_threshold,
                               srgb_lut, sorted, opaque_n, out_indices);
     }
     return remap_nearest(pixels, total_pixels, channels, palette->has_transparency,
-                         thresh, srgb_lut, sorted, opaque_n, out_indices);
+                         alpha_threshold, srgb_lut, sorted, opaque_n, out_indices);
 }
 
 kmc_status kmc_evaluate(const uint8_t *pixels,
@@ -779,17 +755,16 @@ kmc_status kmc_evaluate(const uint8_t *pixels,
     if (!pixels || !palette || !indices || !out_metrics) {
         return KMC_ERR_INVALID_ARG;
     }
-    if (width == 0 || height == 0 || width > SIZE_MAX / height) {
+    if (channels != 3 && channels != 4) {
         return KMC_ERR_INVALID_ARG;
     }
-    if (channels != 3 && channels != 4) {
+    if (width == 0 || height == 0 || width > SIZE_MAX / height / (size_t)channels) {
         return KMC_ERR_INVALID_ARG;
     }
     if (palette->count < 1 || palette->count > KMC_MAX_COLORS) {
         return KMC_ERR_INVALID_ARG;
     }
 
-    uint8_t thresh = (alpha_threshold > 0) ? alpha_threshold : KMC_DEFAULT_ALPHA_THRESHOLD;
     float srgb_lut[256];
     build_srgb_lut(srgb_lut);
 
@@ -807,7 +782,7 @@ kmc_status kmc_evaluate(const uint8_t *pixels,
 
     for (size_t i = 0; i < total; i++) {
         const uint8_t *px = pixels + i * (size_t)channels;
-        if (palette->has_transparency && channels == 4 && px[3] < thresh) {
+        if (palette->has_transparency && channels == 4 && px[3] < alpha_threshold) {
             continue;
         }
         uint8_t idx = indices[i];

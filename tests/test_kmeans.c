@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "kmeans.h"
 #include "png_io.h"
 #include "tui.h"
@@ -8,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 static int failures = 0;
 
@@ -497,6 +500,42 @@ static void test_png8_roundtrip_bitdepths_and_trns(void) {
     free(indices);
 }
 
+static void test_zero_sentinels_honored(void) {
+    /* alpha_threshold == 0 treats all alphas as opaque (no tRNS slot). */
+    uint8_t px[16] = {
+        255, 0, 0, 64,
+        0, 255, 0, 64,
+        0, 0, 255, 255,
+        255, 255, 0, 255
+    };
+    kmc_options opts = kmc_default_options(4);
+    opts.alpha_threshold = 0;
+    kmc_palette pal;
+    CHECK(kmc_fit(px, 2, 2, 4, &opts, &pal) == KMC_OK, "fit with alpha_threshold=0 succeeds");
+    CHECK(pal.has_transparency == 0 && pal.count == 4, "alpha_threshold=0 keeps all pixels opaque");
+
+    /* Negative max_iters / max_samples rejected loudly. */
+    opts = kmc_default_options(4);
+    opts.max_iters = -1;
+    CHECK(kmc_fit(px, 2, 2, 4, &opts, &pal) == KMC_ERR_INVALID_ARG, "rejects negative max_iters");
+    opts = kmc_default_options(4);
+    opts.max_samples = -5;
+    CHECK(kmc_fit(px, 2, 2, 4, &opts, &pal) == KMC_ERR_INVALID_ARG, "rejects negative max_samples");
+
+    /* seed == 0 is distinct from KMC_DEFAULT_SEED. */
+    uint8_t img[64 * 64 * 3];
+    for (size_t i = 0; i < sizeof(img); i++) {
+        img[i] = (uint8_t)((i * 37) ^ (i >> 3));
+    }
+    kmc_options o0 = kmc_default_options(16);
+    o0.seed = 0;
+    kmc_options odef = kmc_default_options(16);
+    kmc_palette p0, pdef;
+    CHECK(kmc_fit(img, 64, 64, 3, &o0, &p0) == KMC_OK, "fit with seed=0 succeeds");
+    CHECK(kmc_fit(img, 64, 64, 3, &odef, &pdef) == KMC_OK, "fit with default seed succeeds");
+    CHECK(memcmp(&p0, &pdef, sizeof(p0)) != 0, "seed=0 is not silently aliased to default seed");
+}
+
 static void test_tui_helpers(void) {
     /* 4x4 checkerboard of black (0) and white (200) downscaled to 2x2 should average to 100. */
     uint8_t src[4 * 4 * 4];
@@ -521,6 +560,14 @@ static void test_tui_helpers(void) {
     }
     CHECK(avg_ok == 1, "box-filter downscale averages 2x2 blocks accurately");
 
+    /* Premultiplied alpha: transparent black (0,0,0,0) next to opaque red (200,0,0,255)
+     * must preserve red RGB (200,0,0) instead of halving to dark red (100,0,0). */
+    uint8_t edge[2 * 4] = { 0, 0, 0, 0, 200, 0, 0, 255 };
+    uint8_t edge_out[4] = { 0 };
+    kmc_tui_downscale_rgba(edge, 2, 1, edge_out, 1, 1);
+    CHECK(edge_out[0] == 200 && edge_out[1] == 0 && edge_out[2] == 0 && edge_out[3] == 127,
+          "downscale premultiplies alpha to avoid dark halos on transparent edges");
+
     char out[256];
     CHECK(kmc_tui_build_save_path("/tmp/kmc_nonexistent_img.png", 64, 0, out, sizeof(out)) == 1,
           "builds non-destructive save path");
@@ -531,15 +578,31 @@ static void test_tui_helpers(void) {
     CHECK(strcmp(out, "/tmp/kmc_nonexistent_img_k32_dither.png") == 0,
           "dither save path appends _k32_dither.png");
 
-    /* Collision check: create the first candidate and verify it advances to _1.png. */
-    FILE *f = fopen("/tmp/kmc_collision_test_k16.png", "wb");
+    /* Dotfile preservation: leading dot is not stripped as an extension. */
+    CHECK(kmc_tui_build_save_path("/tmp/.kmc_hidden", 64, 0, out, sizeof(out)) == 1,
+          "builds save path for unix dotfile");
+    CHECK(strcmp(out, "/tmp/.kmc_hidden_k64.png") == 0,
+          "dotfile keeps leading dot and basename");
+    CHECK(kmc_tui_build_save_path(".kmc_dotpng", 16, 0, out, sizeof(out)) == 1,
+          "builds save path for bare dotfile");
+    CHECK(strcmp(out, ".kmc_dotpng_k16.png") == 0,
+          "bare dotfile keeps full basename");
+
+    /* Collision check using PID-scoped path so concurrent test runs never clash. */
+    char base[128], first[160], expected[160];
+    long pid = (long)getpid();
+    snprintf(base, sizeof(base), "/tmp/kmc_col_%ld.png", pid);
+    snprintf(first, sizeof(first), "/tmp/kmc_col_%ld_k16.png", pid);
+    snprintf(expected, sizeof(expected), "/tmp/kmc_col_%ld_k16_1.png", pid);
+
+    FILE *f = fopen(first, "wb");
     CHECK(f != NULL, "create temporary collision marker");
     if (f) fclose(f);
-    CHECK(kmc_tui_build_save_path("/tmp/kmc_collision_test.png", 16, 0, out, sizeof(out)) == 1,
+    CHECK(kmc_tui_build_save_path(base, 16, 0, out, sizeof(out)) == 1,
           "handles save-path collision");
-    CHECK(strcmp(out, "/tmp/kmc_collision_test_k16_1.png") == 0,
+    CHECK(strcmp(out, expected) == 0,
           "collision advances to _1.png without overwriting");
-    remove("/tmp/kmc_collision_test_k16.png");
+    remove(first);
 }
 
 int main(void) {
@@ -556,6 +619,7 @@ int main(void) {
     test_dither_preserves_midtone_lightness();
     test_quality_improves_with_k();
     test_png8_roundtrip_bitdepths_and_trns();
+    test_zero_sentinels_honored();
     test_tui_helpers();
 
     if (failures > 0) {

@@ -1,3 +1,5 @@
+#define _POSIX_C_SOURCE 200809L
+
 #include "kmeans.h"
 #include "png_io.h"
 #include "tui.h"
@@ -9,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 
 static void print_usage(FILE *out, const char *prog) {
@@ -62,6 +65,17 @@ static long file_size_bytes(const char *path) {
     long sz = ftell(f);
     fclose(f);
     return sz;
+}
+
+static int same_file_path(const char *a, const char *b) {
+    if (strcmp(a, b) == 0) {
+        return 1;
+    }
+    struct stat sa, sb;
+    if (stat(a, &sa) == 0 && stat(b, &sb) == 0) {
+        return (sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino);
+    }
+    return 0;
 }
 
 static double ms_between(clock_t t0, clock_t t1) {
@@ -125,7 +139,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (out_path && strcmp(in_path, out_path) == 0) {
+    if (out_path && same_file_path(in_path, out_path)) {
         fprintf(stderr, "error: output path must not overwrite the input file\n");
         return 1;
     }

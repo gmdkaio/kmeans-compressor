@@ -4,6 +4,9 @@
 #include <limits.h>
 #include <stdlib.h>
 
+/* Matches lodepng's error code 48 ("empty input or invalid parameter"). */
+#define KMC_PNG_ERR_INVALID_ARG 48u
+
 unsigned kmc_png_bitdepth(int palette_count) {
     if (palette_count <= 2) return 1;
     if (palette_count <= 4) return 2;
@@ -18,13 +21,13 @@ unsigned kmc_encode_png8(const uint8_t *indices,
                          unsigned char **out_png,
                          size_t *out_size) {
     if (!indices || !palette || !out_png || !out_size) {
-        return 48; /* lodepng invalid buffer / parameter */
+        return KMC_PNG_ERR_INVALID_ARG;
     }
     if (width == 0 || height == 0 || width > UINT_MAX || height > UINT_MAX) {
-        return 48;
+        return KMC_PNG_ERR_INVALID_ARG;
     }
     if (palette->count < 1 || palette->count > KMC_MAX_COLORS) {
-        return 48;
+        return KMC_PNG_ERR_INVALID_ARG;
     }
 
     *out_png = NULL;
@@ -66,7 +69,7 @@ unsigned kmc_write_png_file(const char *path,
                             const unsigned char *png_buf,
                             size_t png_size) {
     if (!path || !png_buf || png_size == 0) {
-        return 48;
+        return KMC_PNG_ERR_INVALID_ARG;
     }
     return lodepng_save_file(png_buf, png_size, path);
 }
