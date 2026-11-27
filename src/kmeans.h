@@ -42,6 +42,12 @@ typedef struct {
     uint8_t alpha_threshold;
 } kmc_options;
 
+typedef struct {
+    double psnr_db;
+    double mean_oklab_de;
+    double max_oklab_de;
+} kmc_metrics;
+
 /* Color space conversions between 8-bit sRGB and perceptual Oklab. */
 kmc_oklab kmc_rgb_to_oklab(uint8_t r, uint8_t g, uint8_t b);
 kmc_rgba kmc_oklab_to_rgb(kmc_oklab c);
@@ -61,5 +67,29 @@ kmc_status kmc_fit(const uint8_t *pixels,
                    int channels,
                    const kmc_options *opts,
                    kmc_palette *out_palette);
+
+/*
+ * Map every pixel to its nearest palette index (0..palette->count-1).
+ * out_indices must hold width * height bytes (caller-allocated).
+ * Set dither != 0 for serpentine Floyd-Steinberg error diffusion in Oklab.
+ */
+kmc_status kmc_remap(const uint8_t *pixels,
+                     size_t width,
+                     size_t height,
+                     int channels,
+                     const kmc_palette *palette,
+                     uint8_t alpha_threshold,
+                     int dither,
+                     uint8_t *out_indices);
+
+/* Measure RGB PSNR (dB) and Oklab perceptual error between original and quantized indices. */
+kmc_status kmc_evaluate(const uint8_t *pixels,
+                        size_t width,
+                        size_t height,
+                        int channels,
+                        const kmc_palette *palette,
+                        uint8_t alpha_threshold,
+                        const uint8_t *indices,
+                        kmc_metrics *out_metrics);
 
 #endif

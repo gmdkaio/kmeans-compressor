@@ -489,3 +489,357 @@ kmc_status kmc_fit(const uint8_t *pixels,
     finalize_palette(centroids, k, has_transparency, out_palette);
     return KMC_OK;
 }
+
+/*
+ * Fast exact nearest-palette search using lightness-sorted branch-and-bound.
+ * Because (p.L - c.L)^2 <= dist2(p, c), once the lightness gap alone exceeds
+ * best_d we can stop scanning outward in that direction with zero loss of accuracy.
+ */
+typedef struct {
+    kmc_oklab lab;
+    uint8_t pal_idx;
+} sorted_pal_entry;
+
+static int build_sorted_palette(const kmc_palette *palette,
+                                const float srgb_lut[256],
+                                sorted_pal_entry out[KMC_MAX_COLORS]) {
+    int start = palette->has_transparency ? 1 : 0;
+    int n = 0;
+
+    for (int i = start; i < palette->count; i++) {
+        kmc_rgba c = palette->colors[i];
+        sorted_pal_entry entry;
+        entry.lab = rgb_to_oklab_lut(c.r, c.g, c.b, srgb_lut);
+        entry.pal_idx = (uint8_t)i;
+
+        int j = n - 1;
+        while (j >= 0 && entry.lab.L < out[j].lab.L) {
+            out[j + 1] = out[j];
+            j--;
+        }
+        out[j + 1] = entry;
+        n++;
+    }
+    return n;
+}
+
+static uint8_t find_nearest_sorted(kmc_oklab p,
+                                   const sorted_pal_entry *sorted,
+                                   int n) {
+    /* Binary search for the entry whose lightness L is closest to p.L. */
+    int lo = 0;
+    int hi = n - 1;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (sorted[mid].lab.L < p.L) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    int best_pos = lo;
+    float best_d = kmc_oklab_dist2(p, sorted[lo].lab);
+
+    int left = lo - 1;
+    int right = lo + 1;
+
+    while (left >= 0) {
+        float dL = p.L - sorted[left].lab.L;
+        if (dL * dL >= best_d) {
+            break;
+        }
+        float d = kmc_oklab_dist2(p, sorted[left].lab);
+        if (d < best_d) {
+            best_d = d;
+            best_pos = left;
+        }
+        left--;
+    }
+
+    while (right < n) {
+        float dL = sorted[right].lab.L - p.L;
+        if (dL * dL >= best_d) {
+            break;
+        }
+        float d = kmc_oklab_dist2(p, sorted[right].lab);
+        if (d < best_d) {
+            best_d = d;
+            best_pos = right;
+        }
+        right++;
+    }
+
+    return sorted[best_pos].pal_idx;
+}
+
+static float clampf(float x, float lo, float hi) {
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
+
+/* Direct-mapped 24-bit RGB exact cache (power-of-two size for bitmasking). */
+#define KMC_CACHE_SIZE 16384
+#define KMC_CACHE_MASK (KMC_CACHE_SIZE - 1)
+
+static kmc_status remap_nearest(const uint8_t *pixels,
+                                size_t total_pixels,
+                                int channels,
+                                int has_transparency,
+                                uint8_t alpha_threshold,
+                                const float srgb_lut[256],
+                                const sorted_pal_entry *sorted,
+                                int opaque_n,
+                                uint8_t *out_indices) {
+    uint32_t *cache_keys = (uint32_t *)calloc(KMC_CACHE_SIZE, sizeof(*cache_keys));
+    uint8_t *cache_vals = (uint8_t *)malloc(KMC_CACHE_SIZE * sizeof(*cache_vals));
+    if (!cache_keys || !cache_vals) {
+        free(cache_keys);
+        free(cache_vals);
+        return KMC_ERR_ALLOC;
+    }
+
+    for (size_t i = 0; i < total_pixels; i++) {
+        const uint8_t *px = pixels + i * (size_t)channels;
+        if (has_transparency && channels == 4 && px[3] < alpha_threshold) {
+            out_indices[i] = 0;
+            continue;
+        }
+
+        uint32_t r = px[0];
+        uint32_t g = px[1];
+        uint32_t b = px[2];
+        /* Non-zero sentinel bit distinguishes populated slots from zeroed empty ones. */
+        uint32_t key = UINT32_C(0x01000000) | (r << 16) | (g << 8) | b;
+        uint32_t slot = ((r * UINT32_C(2654435761)) ^
+                         (g * UINT32_C(2246822519)) ^
+                         (b * UINT32_C(3266489917))) & KMC_CACHE_MASK;
+
+        if (cache_keys[slot] == key) {
+            out_indices[i] = cache_vals[slot];
+        } else {
+            kmc_oklab lab = rgb_to_oklab_lut((uint8_t)r, (uint8_t)g, (uint8_t)b, srgb_lut);
+            uint8_t idx = find_nearest_sorted(lab, sorted, opaque_n);
+            cache_keys[slot] = key;
+            cache_vals[slot] = idx;
+            out_indices[i] = idx;
+        }
+    }
+
+    free(cache_keys);
+    free(cache_vals);
+    return KMC_OK;
+}
+
+/*
+ * Serpentine Floyd-Steinberg error diffusion in Oklab space.
+ * Alternating row direction (left-to-right, then right-to-left) avoids
+ * diagonal worm artifacts, and two rolling row buffers keep RAM O(width).
+ */
+static kmc_status remap_dithered(const uint8_t *pixels,
+                                 size_t width,
+                                 size_t height,
+                                 int channels,
+                                 const kmc_palette *palette,
+                                 uint8_t alpha_threshold,
+                                 const float srgb_lut[256],
+                                 const sorted_pal_entry *sorted,
+                                 int opaque_n,
+                                 uint8_t *out_indices) {
+    kmc_oklab pal_lab[KMC_MAX_COLORS];
+    for (int i = 0; i < palette->count; i++) {
+        kmc_rgba c = palette->colors[i];
+        pal_lab[i] = rgb_to_oklab_lut(c.r, c.g, c.b, srgb_lut);
+    }
+
+    kmc_oklab *curr_err = (kmc_oklab *)calloc(width, sizeof(*curr_err));
+    kmc_oklab *next_err = (kmc_oklab *)calloc(width, sizeof(*next_err));
+    if (!curr_err || !next_err) {
+        free(curr_err);
+        free(next_err);
+        return KMC_ERR_ALLOC;
+    }
+
+    for (size_t y = 0; y < height; y++) {
+        int reverse = (int)(y & 1);
+        int dir = reverse ? -1 : 1;
+
+        for (size_t step = 0; step < width; step++) {
+            size_t x = reverse ? (width - 1 - step) : step;
+            size_t i = y * width + x;
+            const uint8_t *px = pixels + i * (size_t)channels;
+
+            if (palette->has_transparency && channels == 4 && px[3] < alpha_threshold) {
+                out_indices[i] = 0;
+                continue;
+            }
+
+            kmc_oklab orig = rgb_to_oklab_lut(px[0], px[1], px[2], srgb_lut);
+            kmc_oklab target;
+            target.L = clampf(orig.L + curr_err[x].L, 0.0f, 1.0f);
+            target.a = orig.a + curr_err[x].a;
+            target.b = orig.b + curr_err[x].b;
+
+            uint8_t idx = find_nearest_sorted(target, sorted, opaque_n);
+            out_indices[i] = idx;
+
+            /* Cap runaway streaks on impossible colors while conserving normal error. */
+            float eL = clampf(target.L - pal_lab[idx].L, -0.50f, 0.50f);
+            float ea = clampf(target.a - pal_lab[idx].a, -0.35f, 0.35f);
+            float eb = clampf(target.b - pal_lab[idx].b, -0.35f, 0.35f);
+
+            int xn = (int)x + dir;
+            int xp = (int)x - dir;
+
+            if (xn >= 0 && (size_t)xn < width) {
+                curr_err[xn].L += eL * (7.0f / 16.0f);
+                curr_err[xn].a += ea * (7.0f / 16.0f);
+                curr_err[xn].b += eb * (7.0f / 16.0f);
+            }
+            if (y + 1 < height) {
+                if (xp >= 0 && (size_t)xp < width) {
+                    next_err[xp].L += eL * (3.0f / 16.0f);
+                    next_err[xp].a += ea * (3.0f / 16.0f);
+                    next_err[xp].b += eb * (3.0f / 16.0f);
+                }
+                next_err[x].L += eL * (5.0f / 16.0f);
+                next_err[x].a += ea * (5.0f / 16.0f);
+                next_err[x].b += eb * (5.0f / 16.0f);
+                if (xn >= 0 && (size_t)xn < width) {
+                    next_err[xn].L += eL * (1.0f / 16.0f);
+                    next_err[xn].a += ea * (1.0f / 16.0f);
+                    next_err[xn].b += eb * (1.0f / 16.0f);
+                }
+            }
+        }
+
+        kmc_oklab *tmp = curr_err;
+        curr_err = next_err;
+        next_err = tmp;
+        memset(next_err, 0, width * sizeof(*next_err));
+    }
+
+    free(curr_err);
+    free(next_err);
+    return KMC_OK;
+}
+
+kmc_status kmc_remap(const uint8_t *pixels,
+                     size_t width,
+                     size_t height,
+                     int channels,
+                     const kmc_palette *palette,
+                     uint8_t alpha_threshold,
+                     int dither,
+                     uint8_t *out_indices) {
+    if (!pixels || !palette || !out_indices) {
+        return KMC_ERR_INVALID_ARG;
+    }
+    if (width == 0 || height == 0 || width > SIZE_MAX / height) {
+        return KMC_ERR_INVALID_ARG;
+    }
+    if (channels != 3 && channels != 4) {
+        return KMC_ERR_INVALID_ARG;
+    }
+    if (palette->count < 1 || palette->count > KMC_MAX_COLORS) {
+        return KMC_ERR_INVALID_ARG;
+    }
+
+    size_t total_pixels = width * height;
+    uint8_t thresh = (alpha_threshold > 0) ? alpha_threshold : KMC_DEFAULT_ALPHA_THRESHOLD;
+
+    float srgb_lut[256];
+    build_srgb_lut(srgb_lut);
+
+    sorted_pal_entry sorted[KMC_MAX_COLORS];
+    int opaque_n = build_sorted_palette(palette, srgb_lut, sorted);
+
+    if (opaque_n == 0) {
+        memset(out_indices, 0, total_pixels);
+        return KMC_OK;
+    }
+
+    if (dither) {
+        return remap_dithered(pixels, width, height, channels, palette, thresh,
+                              srgb_lut, sorted, opaque_n, out_indices);
+    }
+    return remap_nearest(pixels, total_pixels, channels, palette->has_transparency,
+                         thresh, srgb_lut, sorted, opaque_n, out_indices);
+}
+
+kmc_status kmc_evaluate(const uint8_t *pixels,
+                        size_t width,
+                        size_t height,
+                        int channels,
+                        const kmc_palette *palette,
+                        uint8_t alpha_threshold,
+                        const uint8_t *indices,
+                        kmc_metrics *out_metrics) {
+    if (!pixels || !palette || !indices || !out_metrics) {
+        return KMC_ERR_INVALID_ARG;
+    }
+    if (width == 0 || height == 0 || width > SIZE_MAX / height) {
+        return KMC_ERR_INVALID_ARG;
+    }
+    if (channels != 3 && channels != 4) {
+        return KMC_ERR_INVALID_ARG;
+    }
+    if (palette->count < 1 || palette->count > KMC_MAX_COLORS) {
+        return KMC_ERR_INVALID_ARG;
+    }
+
+    uint8_t thresh = (alpha_threshold > 0) ? alpha_threshold : KMC_DEFAULT_ALPHA_THRESHOLD;
+    float srgb_lut[256];
+    build_srgb_lut(srgb_lut);
+
+    kmc_oklab pal_lab[KMC_MAX_COLORS];
+    for (int i = 0; i < palette->count; i++) {
+        kmc_rgba c = palette->colors[i];
+        pal_lab[i] = rgb_to_oklab_lut(c.r, c.g, c.b, srgb_lut);
+    }
+
+    size_t total = width * height;
+    size_t opaque_count = 0;
+    double sq_rgb_err = 0.0;
+    double sum_de = 0.0;
+    double max_de = 0.0;
+
+    for (size_t i = 0; i < total; i++) {
+        const uint8_t *px = pixels + i * (size_t)channels;
+        if (palette->has_transparency && channels == 4 && px[3] < thresh) {
+            continue;
+        }
+        uint8_t idx = indices[i];
+        if ((int)idx >= palette->count) {
+            return KMC_ERR_INVALID_ARG;
+        }
+
+        kmc_rgba q = palette->colors[idx];
+        double dr = (double)px[0] - (double)q.r;
+        double dg = (double)px[1] - (double)q.g;
+        double db = (double)px[2] - (double)q.b;
+        sq_rgb_err += dr * dr + dg * dg + db * db;
+
+        kmc_oklab orig = rgb_to_oklab_lut(px[0], px[1], px[2], srgb_lut);
+        double de = sqrt((double)kmc_oklab_dist2(orig, pal_lab[idx]));
+        sum_de += de;
+        if (de > max_de) {
+            max_de = de;
+        }
+        opaque_count++;
+    }
+
+    if (opaque_count == 0) {
+        out_metrics->psnr_db = HUGE_VAL;
+        out_metrics->mean_oklab_de = 0.0;
+        out_metrics->max_oklab_de = 0.0;
+        return KMC_OK;
+    }
+
+    double mse = sq_rgb_err / (3.0 * (double)opaque_count);
+    out_metrics->psnr_db = (mse == 0.0) ? HUGE_VAL : (10.0 * log10((255.0 * 255.0) / mse));
+    out_metrics->mean_oklab_de = sum_de / (double)opaque_count;
+    out_metrics->max_oklab_de = max_de;
+    return KMC_OK;
+}
