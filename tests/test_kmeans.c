@@ -3,6 +3,8 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <time.h>
 
 static int failures = 0;
 
@@ -114,16 +116,160 @@ static void test_rng_determinism_and_range(void) {
     CHECK(mean > 0.49 && mean < 0.51, "unit draws mean is near 0.5");
 }
 
+static int palette_has_rgb(const kmc_palette *p, uint8_t r, uint8_t g, uint8_t b) {
+    int start = p->has_transparency ? 1 : 0;
+    for (int i = start; i < p->count; i++) {
+        if (p->colors[i].r == r && p->colors[i].g == g && p->colors[i].b == b) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void test_fit_invalid_args(void) {
+    uint8_t px[12] = { 0 };
+    kmc_palette pal;
+    kmc_options opts = kmc_default_options(4);
+
+    CHECK(kmc_fit(NULL, 2, 2, 3, &opts, &pal) == KMC_ERR_INVALID_ARG, "rejects NULL pixels");
+    CHECK(kmc_fit(px, 2, 2, 3, NULL, &pal) == KMC_ERR_INVALID_ARG, "rejects NULL opts");
+    CHECK(kmc_fit(px, 2, 2, 3, &opts, NULL) == KMC_ERR_INVALID_ARG, "rejects NULL palette");
+    CHECK(kmc_fit(px, 0, 2, 3, &opts, &pal) == KMC_ERR_INVALID_ARG, "rejects zero width");
+    CHECK(kmc_fit(px, 2, 2, 2, &opts, &pal) == KMC_ERR_INVALID_ARG, "rejects channels=2");
+
+    opts.k = 1;
+    CHECK(kmc_fit(px, 2, 2, 3, &opts, &pal) == KMC_ERR_INVALID_ARG, "rejects k=1");
+    opts.k = 257;
+    CHECK(kmc_fit(px, 2, 2, 3, &opts, &pal) == KMC_ERR_INVALID_ARG, "rejects k=257");
+}
+
+static void test_fit_exact_four_colors(void) {
+    const size_t w = 64, h = 64;
+    uint8_t *img = (uint8_t *)malloc(w * h * 3);
+    CHECK(img != NULL, "alloc synthetic 4-color image");
+
+    const uint8_t palette_src[4][3] = {
+        { 220,  30,  30 },
+        {  20, 180,  40 },
+        {  30,  60, 230 },
+        { 240, 220,  40 }
+    };
+
+    for (size_t i = 0; i < w * h; i++) {
+        const uint8_t *c = palette_src[i % 4];
+        img[i * 3 + 0] = c[0];
+        img[i * 3 + 1] = c[1];
+        img[i * 3 + 2] = c[2];
+    }
+
+    kmc_palette pal;
+    kmc_options opts = kmc_default_options(4);
+    CHECK(kmc_fit(img, w, h, 3, &opts, &pal) == KMC_OK, "fit k=4 succeeds");
+    CHECK(pal.count == 4 && pal.has_transparency == 0, "recovers 4 opaque colors");
+    for (int i = 0; i < 4; i++) {
+        CHECK(palette_has_rgb(&pal, palette_src[i][0], palette_src[i][1], palette_src[i][2]),
+              "exact source color present for k=4");
+    }
+
+    /* Requesting more colors than exist should shrink cleanly without duplicates. */
+    opts = kmc_default_options(16);
+    CHECK(kmc_fit(img, w, h, 3, &opts, &pal) == KMC_OK, "fit k=16 on 4-color image succeeds");
+    CHECK(pal.count == 4, "unique_colors < k shrinks palette count to 4");
+    for (int i = 0; i < 4; i++) {
+        CHECK(palette_has_rgb(&pal, palette_src[i][0], palette_src[i][1], palette_src[i][2]),
+              "exact source color present for k=16");
+    }
+
+    free(img);
+}
+
+static void test_fit_transparency(void) {
+    const size_t w = 64, h = 64;
+    uint8_t *img = (uint8_t *)malloc(w * h * 4);
+    CHECK(img != NULL, "alloc RGBA image");
+
+    const uint8_t src[3][3] = {
+        { 250, 250, 250 },
+        {  25,  25,  25 },
+        { 200,  40, 120 }
+    };
+
+    for (size_t i = 0; i < w * h; i++) {
+        if (i % 2 == 0) {
+            img[i * 4 + 0] = 99;
+            img[i * 4 + 1] = 88;
+            img[i * 4 + 2] = 77;
+            img[i * 4 + 3] = 0;
+        } else {
+            const uint8_t *c = src[(i / 2) % 3];
+            img[i * 4 + 0] = c[0];
+            img[i * 4 + 1] = c[1];
+            img[i * 4 + 2] = c[2];
+            img[i * 4 + 3] = 255;
+        }
+    }
+
+    kmc_palette pal;
+    kmc_options opts = kmc_default_options(4);
+    CHECK(kmc_fit(img, w, h, 4, &opts, &pal) == KMC_OK, "fit RGBA image succeeds");
+    CHECK(pal.has_transparency == 1, "detects transparency");
+    CHECK(pal.count == 4, "1 transparent slot + 3 opaque colors");
+    CHECK(pal.colors[0].a == 0, "index 0 is transparent");
+    for (int i = 0; i < 3; i++) {
+        CHECK(palette_has_rgb(&pal, src[i][0], src[i][1], src[i][2]),
+              "opaque color recovered with transparent background");
+    }
+
+    /* Fully transparent image must not divide by zero. */
+    memset(img, 0, w * h * 4);
+    opts = kmc_default_options(8);
+    CHECK(kmc_fit(img, w, h, 4, &opts, &pal) == KMC_OK, "fully transparent image succeeds");
+    CHECK(pal.has_transparency == 1 && pal.count == 1 && pal.colors[0].a == 0,
+          "fully transparent image produces single transparent entry");
+
+    free(img);
+}
+
+static void test_fit_determinism(void) {
+    const size_t w = 128, h = 128;
+    uint8_t *img = (uint8_t *)malloc(w * h * 3);
+    CHECK(img != NULL, "alloc gradient image");
+
+    for (size_t y = 0; y < h; y++) {
+        for (size_t x = 0; x < w; x++) {
+            size_t idx = (y * w + x) * 3;
+            img[idx + 0] = (uint8_t)(x * 2);
+            img[idx + 1] = (uint8_t)(y * 2);
+            img[idx + 2] = (uint8_t)((x + y));
+        }
+    }
+
+    kmc_options opts = kmc_default_options(16);
+    opts.seed = 9999;
+
+    kmc_palette p1, p2;
+    CHECK(kmc_fit(img, w, h, 3, &opts, &p1) == KMC_OK, "first gradient fit succeeds");
+    CHECK(kmc_fit(img, w, h, 3, &opts, &p2) == KMC_OK, "second gradient fit succeeds");
+    CHECK(p1.count == 16, "gradient produces 16 distinct colors");
+    CHECK(memcmp(&p1, &p2, sizeof(p1)) == 0, "same seed yields byte-identical palette");
+
+    free(img);
+}
+
 int main(void) {
     test_oklab_anchors();
     test_oklab_roundtrip();
     test_oklab_clamping();
     test_rng_determinism_and_range();
+    test_fit_invalid_args();
+    test_fit_exact_four_colors();
+    test_fit_transparency();
+    test_fit_determinism();
 
     if (failures > 0) {
         fprintf(stderr, "%d test(s) failed\n", failures);
         return 1;
     }
-    printf("all batch 2 tests passed\n");
+    printf("all batch 2 + 3 tests passed\n");
     return 0;
 }

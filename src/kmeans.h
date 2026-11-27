@@ -51,4 +51,15 @@ float kmc_oklab_dist2(kmc_oklab x, kmc_oklab y);
 uint64_t kmc_rng_next(uint64_t *state);
 double kmc_rng_unit(uint64_t *state);
 
+/* Default options for a target palette size k (2..256). */
+kmc_options kmc_default_options(int k);
+
+/* Fit up to opts->k palette colors from interleaved RGB (3) or RGBA (4) pixels. */
+kmc_status kmc_fit(const uint8_t *pixels,
+                   size_t width,
+                   size_t height,
+                   int channels,
+                   const kmc_options *opts,
+                   kmc_palette *out_palette);
+
 #endif
