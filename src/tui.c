@@ -3,6 +3,7 @@
 
 #include "tui.h"
 #include "png_io.h"
+#include "viz.h"
 #include "lodepng.h"
 
 #include <errno.h>
@@ -321,10 +322,17 @@ typedef enum {
     KEY_INC1,
     KEY_DITHER,
     KEY_ORIG,
+    KEY_HEATMAP,
     KEY_EXACT,
     KEY_SAVE,
     KEY_QUIT
 } tui_key;
+
+typedef enum {
+    VIEW_QUANT = 0,
+    VIEW_ORIG = 1,
+    VIEW_HEATMAP = 2
+} tui_view;
 
 /*
  * Wait up to timeout_ms for one byte from stdin.
@@ -386,6 +394,7 @@ static tui_key read_key(void) {
     if (c == ']' || c == '+' || c == '=') return KEY_INC1;
     if (c == 'd' || c == 'D') return KEY_DITHER;
     if (c == 'o' || c == 'O') return KEY_ORIG;
+    if (c == 'm' || c == 'M') return KEY_HEATMAP;
     if (c == 'e' || c == 'E') return KEY_EXACT;
     if (c == 's' || c == 'S') return KEY_SAVE;
 
@@ -408,17 +417,30 @@ static tui_key read_key(void) {
 static kmc_rgba preview_pixel(const uint8_t *preview_rgba,
                               const uint8_t *preview_idx,
                               const kmc_palette *pal,
+                              const kmc_oklab *pal_lab,
                               size_t pw,
                               size_t x,
                               size_t y,
-                              int show_orig) {
+                              tui_view view) {
     size_t i = y * pw + x;
     kmc_rgba c;
-    if (show_orig) {
+    if (view == VIEW_ORIG) {
         c.r = preview_rgba[i * 4 + 0];
         c.g = preview_rgba[i * 4 + 1];
         c.b = preview_rgba[i * 4 + 2];
         c.a = preview_rgba[i * 4 + 3];
+    } else if (view == VIEW_HEATMAP) {
+        uint8_t pidx = preview_idx[i];
+        kmc_rgba q = pal->colors[pidx];
+        if (q.a < 128) {
+            c.r = 0; c.g = 0; c.b = 0; c.a = 0;
+        } else {
+            kmc_oklab orig = kmc_rgb_to_oklab(preview_rgba[i * 4 + 0],
+                                              preview_rgba[i * 4 + 1],
+                                              preview_rgba[i * 4 + 2]);
+            float de = sqrtf(kmc_oklab_dist2(orig, pal_lab[pidx]));
+            c = kmc_viz_heatmap_color(de);
+        }
     } else {
         c = pal->colors[preview_idx[i]];
     }
@@ -445,7 +467,7 @@ static void render_frame(strbuf *sb,
                          const uint8_t *preview_idx,
                          size_t pw,
                          size_t ph,
-                         int show_orig,
+                         tui_view view,
                          double fit_ms,
                          double prev_ms,
                          int exact_valid,
@@ -459,18 +481,29 @@ static void render_frame(strbuf *sb,
     char line[512];
     const char *base = strrchr(in_path, '/');
     const char *label = base ? (base + 1) : in_path;
+    const char *view_label = (view == VIEW_ORIG) ? "ORIGINAL"
+                           : (view == VIEW_HEATMAP) ? "HEATMAP"
+                           : "quant";
     snprintf(line, sizeof(line),
              " kmc | %s (%zux%zu) | K=%d (%d,%u-bit%s) | %s | %s",
              label, img_w, img_h, opts->k, pal->count,
              kmc_png_bitdepth(pal->count),
              pal->has_transparency ? "+tRNS" : "",
              opts->dither ? "dither" : "flat",
-             show_orig ? "ORIGINAL" : "quant");
+             view_label);
     sb_append(sb, "\x1b[1;37m");
     sb_append_clipped(sb, line, cols);
     sb_append(sb, "\x1b[0m\x1b[K\r\n");
 
     /* Half-block truecolor preview: 2 vertical pixels per terminal row */
+    kmc_oklab pal_lab[KMC_MAX_COLORS];
+    if (view == VIEW_HEATMAP) {
+        for (int i = 0; i < pal->count; i++) {
+            kmc_rgba c = pal->colors[i];
+            pal_lab[i] = kmc_rgb_to_oklab(c.r, c.g, c.b);
+        }
+    }
+
     size_t cell_rows = (ph + 1) / 2;
     size_t pad_left = ((size_t)cols > pw) ? (((size_t)cols - pw) / 2) : 0;
 
@@ -482,8 +515,8 @@ static void render_frame(strbuf *sb,
         size_t y_bot = (y_top + 1 < ph) ? (y_top + 1) : y_top;
 
         for (size_t x = 0; x < pw; x++) {
-            kmc_rgba top = preview_pixel(preview_rgba, preview_idx, pal, pw, x, y_top, show_orig);
-            kmc_rgba bot = preview_pixel(preview_rgba, preview_idx, pal, pw, x, y_bot, show_orig);
+            kmc_rgba top = preview_pixel(preview_rgba, preview_idx, pal, pal_lab, pw, x, y_top, view);
+            kmc_rgba bot = preview_pixel(preview_rgba, preview_idx, pal, pal_lab, pw, x, y_bot, view);
             sb_printf(sb, "\x1b[38;2;%u;%u;%um\x1b[48;2;%u;%u;%um\xe2\x96\x80",
                       top.r, top.g, top.b, bot.r, bot.g, bot.b);
         }
@@ -553,7 +586,7 @@ static void render_frame(strbuf *sb,
         }
         sb_append(sb, "\x1b[0m\x1b[K");
     } else {
-        const char *help = " [<-/->] K  [[-/+]] +/-1  [d] dither  [o] orig  [e] size  [s] save  [q] quit";
+        const char *help = " [<-/->] K [+/-] +-1 [d] dither [o] orig [m] map [e] size [s] save [q] quit";
         sb_append(sb, "\x1b[2m");
         sb_append_clipped(sb, help, cols);
         sb_append(sb, "\x1b[0m\x1b[K");
@@ -600,7 +633,7 @@ int kmc_tui_run(const char *in_path,
     int need_fit = 1;
     int need_remap = 1;
     int need_draw = 1;
-    int show_orig = 0;
+    tui_view view = VIEW_QUANT;
     double fit_ms = 0.0;
     double prev_ms = 0.0;
 
@@ -676,7 +709,7 @@ int kmc_tui_run(const char *in_path,
 
         if (need_draw) {
             render_frame(&sb, cols, rows, in_path, in_file_bytes, width, height,
-                         &opts, &pal, preview_rgba, preview_idx, pw, ph, show_orig,
+                         &opts, &pal, preview_rgba, preview_idx, pw, ph, view,
                          fit_ms, prev_ms, exact_valid, cached_png_size, &cached_metrics,
                          status_msg);
             need_draw = 0;
@@ -716,7 +749,10 @@ int kmc_tui_run(const char *in_path,
             cached_png = NULL;
             cached_png_size = 0;
         } else if (key == KEY_ORIG) {
-            show_orig = !show_orig;
+            view = (view == VIEW_ORIG) ? VIEW_QUANT : VIEW_ORIG;
+            need_draw = 1;
+        } else if (key == KEY_HEATMAP) {
+            view = (view == VIEW_HEATMAP) ? VIEW_QUANT : VIEW_HEATMAP;
             need_draw = 1;
         } else if (key == KEY_EXACT || key == KEY_SAVE) {
             if (!exact_valid) {

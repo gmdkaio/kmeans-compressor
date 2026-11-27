@@ -3,6 +3,7 @@
 #include "kmeans.h"
 #include "png_io.h"
 #include "tui.h"
+#include "viz.h"
 #include "lodepng.h"
 
 #include <math.h>
@@ -605,6 +606,137 @@ static void test_tui_helpers(void) {
     remove(first);
 }
 
+typedef struct {
+    int seed_count;
+    int lloyd_count;
+    int bad_events;
+} trace_spy;
+
+static void on_trace_event(const kmc_trace_event *ev, void *user) {
+    trace_spy *spy = (trace_spy *)user;
+    if (!ev || !ev->centroids || !ev->samples || ev->sample_count == 0) {
+        spy->bad_events++;
+        return;
+    }
+    if (ev->stage == KMC_STAGE_SEED) {
+        spy->seed_count++;
+        if (ev->step != spy->seed_count || ev->k != spy->seed_count || ev->assignments != NULL) {
+            spy->bad_events++;
+        }
+    } else if (ev->stage == KMC_STAGE_LLOYD) {
+        spy->lloyd_count++;
+        if (ev->step != spy->lloyd_count || ev->assignments == NULL || ev->max_shift < 0.0f) {
+            spy->bad_events++;
+        } else {
+            for (size_t i = 0; i < ev->sample_count; i++) {
+                if (ev->assignments[i] < 0 || ev->assignments[i] >= ev->k) {
+                    spy->bad_events++;
+                    break;
+                }
+            }
+        }
+    } else {
+        spy->bad_events++;
+    }
+}
+
+static void test_fit_trace_callback(void) {
+    const size_t w = 96, h = 96;
+    uint8_t *img = (uint8_t *)malloc(w * h * 3);
+    CHECK(img != NULL, "alloc trace gradient image");
+
+    for (size_t y = 0; y < h; y++) {
+        for (size_t x = 0; x < w; x++) {
+            size_t i = (y * w + x) * 3;
+            img[i + 0] = (uint8_t)((x * 255) / w);
+            img[i + 1] = (uint8_t)((y * 255) / h);
+            img[i + 2] = (uint8_t)(((x + y) * 127) / w);
+        }
+    }
+
+    kmc_options opts = kmc_default_options(16);
+    kmc_palette pal_plain, pal_traced;
+    trace_spy spy = { 0, 0, 0 };
+
+    CHECK(kmc_fit(img, w, h, 3, &opts, &pal_plain) == KMC_OK, "plain kmc_fit succeeds");
+    CHECK(kmc_fit_trace(img, w, h, 3, &opts, &pal_traced, on_trace_event, &spy) == KMC_OK,
+          "kmc_fit_trace succeeds");
+    CHECK(spy.bad_events == 0, "all trace events have valid stage, step, and assignments");
+    CHECK(spy.seed_count == 16, "fires 16 KMC_STAGE_SEED events for K=16");
+    CHECK(spy.lloyd_count >= 1 && spy.lloyd_count <= opts.max_iters,
+          "fires at least one KMC_STAGE_LLOYD event");
+    CHECK(memcmp(&pal_plain, &pal_traced, sizeof(pal_plain)) == 0,
+          "traced fit produces byte-identical palette to plain fit");
+
+    free(img);
+}
+
+static void test_viz_export_and_heatmap(void) {
+    kmc_rgba c0 = kmc_viz_heatmap_color(0.0f);
+    kmc_rgba c1 = kmc_viz_heatmap_color(0.07f);
+    kmc_rgba c2 = kmc_viz_heatmap_color(0.14f);
+    kmc_oklab l0 = kmc_rgb_to_oklab(c0.r, c0.g, c0.b);
+    kmc_oklab l1 = kmc_rgb_to_oklab(c1.r, c1.g, c1.b);
+    kmc_oklab l2 = kmc_rgb_to_oklab(c2.r, c2.g, c2.b);
+    CHECK(l0.L < l1.L && l1.L < l2.L, "heatmap lightness increases monotonically with dE");
+
+    const size_t w = 64, h = 48;
+    uint8_t *img = (uint8_t *)malloc(w * h * 3);
+    CHECK(img != NULL, "alloc viz synthetic image");
+    for (size_t y = 0; y < h; y++) {
+        for (size_t x = 0; x < w; x++) {
+            size_t i = (y * w + x) * 3;
+            img[i + 0] = (uint8_t)((x * 255) / w);
+            img[i + 1] = (uint8_t)((y * 255) / h);
+            img[i + 2] = (uint8_t)(255 - (x * 255) / w);
+        }
+    }
+
+    char dir[128];
+    snprintf(dir, sizeof(dir), "/tmp/kmc_viz_test_%ld", (long)getpid());
+    kmc_options opts = kmc_default_options(8);
+    opts.max_iters = 5;
+    kmc_palette pal;
+    int frames = 0;
+
+    CHECK(kmc_viz_export_trace(img, w, h, 3, &opts, dir, &pal, &frames) == KMC_OK,
+          "kmc_viz_export_trace succeeds");
+    CHECK(frames >= 9, "exports seed + lloyd frames");
+
+    /* Verify first and last frames decode as valid 1280x720 RGB PNGs. */
+    char fpath[192];
+    for (int f = 0; f < frames; f++) {
+        snprintf(fpath, sizeof(fpath), "%s/frame_%03d.png", dir, f);
+        if (f == 0 || f == frames - 1) {
+            unsigned char *dec = NULL;
+            unsigned dw = 0, dh = 0;
+            CHECK(lodepng_decode24_file(&dec, &dw, &dh, fpath) == 0, "viz frame is valid PNG");
+            CHECK(dw == 1280 && dh == 720, "viz frame is 1280x720");
+            free(dec);
+        }
+        remove(fpath);
+    }
+    /* Invalid args must fail cleanly before mkdir or reading pixels. */
+    uint8_t tiny[4] = { 0 };
+    CHECK(kmc_viz_export_trace(tiny, 2, 2, 1, &opts, dir, &pal, &frames) == KMC_ERR_INVALID_ARG,
+          "viz rejects invalid channels=1 before reading buffer");
+    CHECK(kmc_viz_export_trace(tiny, 0, 2, 3, &opts, dir, &pal, &frames) == KMC_ERR_INVALID_ARG,
+          "viz rejects zero width");
+
+    /* All-transparent RGBA image must emit 1 valid summary frame instead of 0. */
+    uint8_t *trans = (uint8_t *)calloc(32 * 32 * 4, 1);
+    CHECK(trans != NULL, "alloc all-transparent viz test");
+    frames = 0;
+    CHECK(kmc_viz_export_trace(trans, 32, 32, 4, &opts, dir, &pal, &frames) == KMC_OK,
+          "viz handles all-transparent image");
+    CHECK(frames == 1, "all-transparent image writes 1 summary frame");
+    snprintf(fpath, sizeof(fpath), "%s/frame_000.png", dir);
+    remove(fpath);
+    rmdir(dir);
+    free(trans);
+    free(img);
+}
+
 int main(void) {
     test_oklab_anchors();
     test_oklab_roundtrip();
@@ -621,11 +753,13 @@ int main(void) {
     test_png8_roundtrip_bitdepths_and_trns();
     test_zero_sentinels_honored();
     test_tui_helpers();
+    test_fit_trace_callback();
+    test_viz_export_and_heatmap();
 
     if (failures > 0) {
         fprintf(stderr, "%d test(s) failed\n", failures);
         return 1;
     }
-    printf("all batch 2 + 3 + 4 + 5 + 6 tests passed\n");
+    printf("all unit tests passed\n");
     return 0;
 }

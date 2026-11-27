@@ -1,5 +1,8 @@
 # Exclude vendored third-party libraries from GitHub language stats and diffs
 include/** linguist-vendored
 
+# Collapse generated JetBrains Mono bitmap atlas in diffs
+src/font_jbmono.h linguist-generated
+
 # Ensure C99 headers are classified as C rather than C++
 src/*.h linguist-language=C
