@@ -1,5 +1,6 @@
 #include "kmeans.h"
 #include "png_io.h"
+#include "tui.h"
 #include "lodepng.h"
 #include "stb_image.h"
 
@@ -12,11 +13,13 @@
 
 static void print_usage(FILE *out, const char *prog) {
     fprintf(out,
-            "usage: %s <input> -o <output.png> [options]\n"
+            "usage: %s <input> [-o <output.png>] [options]\n"
+            "\n"
+            "  omit -o to open the interactive 24-bit ANSI terminal preview (TUI)\n"
             "\n"
             "options:\n"
             "  -k <2..256>     target palette colors (default: 64)\n"
-            "  -o <path>       output indexed PNG-8 file (never overwrites input)\n"
+            "  -o <path>       CLI mode: write indexed PNG-8 file (never overwrites input)\n"
             "  -d, --dither    enable serpentine Floyd-Steinberg dithering in Oklab\n"
             "  --seed <n>      deterministic PRNG seed (uint64)\n"
             "  --samples <n>   max subsample pixels for K-Means++ (default: 8192)\n"
@@ -122,12 +125,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    if (!out_path) {
-        fprintf(stderr, "error: interactive TUI mode is not wired yet; pass -o <output.png>\n");
-        return 1;
-    }
-
-    if (strcmp(in_path, out_path) == 0) {
+    if (out_path && strcmp(in_path, out_path) == 0) {
         fprintf(stderr, "error: output path must not overwrite the input file\n");
         return 1;
     }
@@ -143,6 +141,12 @@ int main(int argc, char **argv) {
 
     size_t width = (size_t)w;
     size_t height = (size_t)h;
+
+    if (!out_path) {
+        int rc = kmc_tui_run(in_path, in_bytes, pixels, width, height, opts);
+        stbi_image_free(pixels);
+        return rc;
+    }
     uint8_t *indices = (uint8_t *)malloc(width * height);
     if (!indices) {
         fprintf(stderr, "error: out of memory allocating index buffer\n");

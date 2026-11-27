@@ -1,5 +1,6 @@
 #include "kmeans.h"
 #include "png_io.h"
+#include "tui.h"
 #include "lodepng.h"
 
 #include <math.h>
@@ -496,6 +497,51 @@ static void test_png8_roundtrip_bitdepths_and_trns(void) {
     free(indices);
 }
 
+static void test_tui_helpers(void) {
+    /* 4x4 checkerboard of black (0) and white (200) downscaled to 2x2 should average to 100. */
+    uint8_t src[4 * 4 * 4];
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 4; x++) {
+            uint8_t v = ((x + y) & 1) ? 200 : 0;
+            int idx = (y * 4 + x) * 4;
+            src[idx + 0] = v;
+            src[idx + 1] = v;
+            src[idx + 2] = v;
+            src[idx + 3] = 255;
+        }
+    }
+    uint8_t dst[2 * 2 * 4];
+    kmc_tui_downscale_rgba(src, 4, 4, dst, 2, 2);
+    int avg_ok = 1;
+    for (int i = 0; i < 4; i++) {
+        if (dst[i * 4 + 0] != 100 || dst[i * 4 + 1] != 100 ||
+            dst[i * 4 + 2] != 100 || dst[i * 4 + 3] != 255) {
+            avg_ok = 0;
+        }
+    }
+    CHECK(avg_ok == 1, "box-filter downscale averages 2x2 blocks accurately");
+
+    char out[256];
+    CHECK(kmc_tui_build_save_path("/tmp/kmc_nonexistent_img.png", 64, 0, out, sizeof(out)) == 1,
+          "builds non-destructive save path");
+    CHECK(strcmp(out, "/tmp/kmc_nonexistent_img_k64.png") == 0,
+          "save path strips extension and appends _k64.png");
+    CHECK(kmc_tui_build_save_path("/tmp/kmc_nonexistent_img.jpg", 32, 1, out, sizeof(out)) == 1,
+          "builds dither save path");
+    CHECK(strcmp(out, "/tmp/kmc_nonexistent_img_k32_dither.png") == 0,
+          "dither save path appends _k32_dither.png");
+
+    /* Collision check: create the first candidate and verify it advances to _1.png. */
+    FILE *f = fopen("/tmp/kmc_collision_test_k16.png", "wb");
+    CHECK(f != NULL, "create temporary collision marker");
+    if (f) fclose(f);
+    CHECK(kmc_tui_build_save_path("/tmp/kmc_collision_test.png", 16, 0, out, sizeof(out)) == 1,
+          "handles save-path collision");
+    CHECK(strcmp(out, "/tmp/kmc_collision_test_k16_1.png") == 0,
+          "collision advances to _1.png without overwriting");
+    remove("/tmp/kmc_collision_test_k16.png");
+}
+
 int main(void) {
     test_oklab_anchors();
     test_oklab_roundtrip();
@@ -510,11 +556,12 @@ int main(void) {
     test_dither_preserves_midtone_lightness();
     test_quality_improves_with_k();
     test_png8_roundtrip_bitdepths_and_trns();
+    test_tui_helpers();
 
     if (failures > 0) {
         fprintf(stderr, "%d test(s) failed\n", failures);
         return 1;
     }
-    printf("all batch 2 + 3 + 4 + 5 tests passed\n");
+    printf("all batch 2 + 3 + 4 + 5 + 6 tests passed\n");
     return 0;
 }
